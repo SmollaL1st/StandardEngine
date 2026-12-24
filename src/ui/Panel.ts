@@ -1,90 +1,131 @@
-import GUI, { type Controller } from 'lil-gui';
-import pkg from '../../package.json';
-import { FABRICS, type FabricId, type Settings } from '../app/Settings';
-import { LIGHT_PRESETS } from '../render/Lighting';
-
-export type ChangeKind = 'size' | 'yaw' | 'mirror' | 'fabric' | 'material' | 'pose' | 'sag' | 'fringe' | 'light' | 'style' | 'view' | 'output';
+import type { Settings } from '../app/Settings';
+import { defaultSettings } from '../app/Settings';
+import type { Part } from '../app/Studio';
+import { LIGHT_PRESETS, warmthToKelvin, type PresetId } from '../render/Lighting';
+import { choice, lightBall, slider, toggle, type Control } from './controls';
+import { h, icon } from './dom';
 
 export interface PanelActions {
-    upload(): void;
+    pick(): void;
     newFolds(): void;
-    resetView(): void;
-    exportPNG(): void;
-    copyPNG(): void;
-    resetAll(): void;
-    changed(kind: ChangeKind): void;
+    reset(): void;
+    save(): void;
+    copy(): void;
+    changed(part: Part | 'output'): void;
 }
 
-const options = <T extends string>(entries: Record<T, string>) =>
-    Object.fromEntries(Object.entries(entries).map(([value, label]) => [label, value])) as Record<string, T>;
+const percent = (v: number) => `${Math.round(v * 100)}%`;
+const TABS = [['shape', 'Форма'], ['fringe', 'Бахрома'], ['light', 'Свет'], ['style', 'Стиль']] as const;
+type Tab = typeof TABS[number][0];
 
-/** Compact settings panel: the flag, its dome drape, light and PNG export. */
+/** The whole interface beside the picture: the flag, four short tabs and saving. */
 export class Panel {
-    readonly gui: GUI;
+    private readonly controls: Control[] = [];
+    private readonly tabs = new Map<Tab, { button: HTMLButtonElement; page: HTMLElement }>();
+    private readonly thumb = h('canvas', { class: 'thumb', width: 144, height: 96, 'aria-hidden': 'true' });
+    private readonly name = h('span', { class: 'flag-name' });
+    private readonly save: HTMLButtonElement;
+    private readonly copy: HTMLButtonElement;
+    private readonly saveLabel = h('span', {}, 'Сохранить PNG');
+    private readonly extras: { style: 'real' | 'anime'; element: HTMLElement }[] = [];
+    private readonly settings: Settings;
 
-    constructor(container: HTMLElement, s: Settings, actions: PanelActions) {
-        const gui = this.gui = new GUI({ container, title: 'Купольный флаг', width: 300 });
-        const on = (kind: ChangeKind) => () => actions.changed(kind);
+    constructor(host: HTMLElement, settings: Settings, actions: PanelActions) {
+        const s = this.settings = settings, d = defaultSettings();
+        const changed = (part: Part | 'output') => () => { this.sync(); actions.changed(part); };
+        const add = <T extends Control>(control: T) => { this.controls.push(control); return control.element; };
+        const bar = (label: string, target: object, key: string, fallback: number, part: Part, min: number, max: number, step: number, format: (v: number) => string, track?: string) =>
+            add(slider(target as Record<string, number>, key, label, { min, max, step, reset: fallback, format, track }, () => actions.changed(part)));
 
-        const flag = gui.addFolder('Флаг');
-        flag.add({ upload: () => actions.upload() }, 'upload').name('📂 Загрузить изображение…');
-        flag.add(s.flag, 'height', 0.6, 1.4, 0.01).name('Высота полотна, м').onFinishChange(on('size'));
-        flag.add(s.flag, 'yaw', -180, 180, 1).name('Поворот, °').onChange(on('yaw'));
-        flag.add(s.flag, 'mirror').name('Отзеркалить флаг').onChange(on('mirror'));
-        flag.add(s.flag, 'flipImage').name('Отразить рисунок').onChange(on('mirror'));
-        const fabrics = Object.fromEntries(Object.entries(FABRICS).map(([k, f]) => [k, f.label])) as Record<FabricId, string>;
-        flag.add(s.flag, 'fabric', options(fabrics)).name('Ткань').onChange(() => {
-            s.flag.gloss = FABRICS[s.flag.fabric].gloss;
-            actions.changed('fabric'); this.refresh();
+        const head = h('header', { class: 'head' }, h('h1', {}, 'Standard Engine'),
+            h('button', { type: 'button', class: 'plain', title: 'Вернуть исходные настройки', 'aria-label': 'Вернуть исходные настройки', click: () => actions.reset() }, icon('reset')),
+            h('a', { class: 'plain', href: 'https://github.com/SmollaL1st/StandardEngine', target: '_blank', rel: 'noreferrer', title: 'Исходный код на GitHub', 'aria-label': 'Исходный код на GitHub' }, icon('code')));
+        const flag = h('button', { type: 'button', class: 'flag', click: () => actions.pick() }, this.thumb,
+            h('span', { class: 'flag-text' }, this.name, h('span', { class: 'flag-action' }, 'Заменить картинку')));
+
+        const shape = this.page('shape',
+            h('button', { type: 'button', class: 'wide', click: () => actions.newFolds() }, icon('shuffle'), 'Новые складки'),
+            bar('Ширина купола', s.shape, 'width', d.shape.width, 'shape', 0, 1, 0.01, percent),
+            bar('Складки', s.shape, 'folds', d.shape.folds, 'shape', 0, 1, 0.01, percent),
+            bar('Ветер', s.shape, 'wind', 0, 'view', 0, 1, 0.01, v => v ? percent(v) : 'нет'),
+            add(toggle(s.flag, 'mirror', 'Отзеркалить флаг', changed('surface'))),
+            add(toggle(s.flag, 'flipImage', 'Отразить рисунок', changed('surface'))));
+        const fringe = this.page('fringe',
+            add(choice(s.fringe, 'color', 'Цвет бахромы и стойки', [['gold', 'Золото'], ['silver', 'Серебро'], ['none', 'Нет']], changed('fringe'), 'swatches')),
+            bar('Длина', s.fringe, 'length', d.fringe.length, 'fringe', 1.5, 10, 0.1, v => `${v.toFixed(1).replace('.', ',')} см`),
+            bar('Нитей на 10 см', s.fringe, 'density', d.fringe.density, 'fringe', 30, 180, 5, v => String(v)),
+            add(toggle(s.fringe, 'cord', 'Шнур с кистями', changed('fringe'))));
+
+        const preset = choice(s.light, 'preset', 'Готовый свет', (Object.keys(LIGHT_PRESETS) as PresetId[]).map(id => [id, LIGHT_PRESETS[id].label] as [PresetId, string]), () => {
+            Object.assign(s.light, LIGHT_PRESETS[s.light.preset].main); changed('light')();
+        }, 'stack');
+        const light = this.page('light',
+            h('div', { class: 'light' }, add(lightBall(s.light, () => actions.changed('light'))), add(preset)),
+            bar('Яркость', s.light, 'brightness', 1, 'light', 0.2, 2.2, 0.01, percent),
+            bar('Теплота', s.light, 'warmth', 0, 'light', -1, 1, 0.02, v => `${Math.round(warmthToKelvin(v) / 100) * 100} K`, 'bar-warmth'),
+            bar('Мягкость теней', s.light, 'softness', 0.5, 'light', 0, 1, 0.01, percent));
+
+        const gloss = bar('Блеск ткани', s.flag, 'gloss', d.flag.gloss, 'surface', 0, 1, 0.01, percent);
+        const line = bar('Толщина контура', s.view, 'line', d.view.line, 'view', 0.5, 5, 0.1, v => v.toFixed(1).replace('.', ','));
+        this.extras.push({ style: 'real', element: gloss }, { style: 'anime', element: line });
+        const style = this.page('style',
+            add(choice(s.view, 'style', 'Рисовать как', [['real', 'Реализм'], ['anime', 'Аниме']], changed('view'))), gloss, line,
+            add(choice(s.view, 'backdrop', 'Фон в окне (в PNG не попадает)', [['light', 'Светлый'], ['dark', 'Тёмный'], ['checker', 'Прозрачный']], changed('view'))));
+
+        const list = h('div', { class: 'tabs', role: 'tablist', 'aria-label': 'Настройки флага' }, ...TABS.map(([id, label]) => {
+            const button = h('button', { type: 'button', role: 'tab', id: `tab-${id}`, 'aria-controls': `page-${id}`, click: () => this.open(id) }, label);
+            this.tabs.set(id, { button, page: { shape, fringe, light, style }[id] });
+            return button;
+        }));
+        list.addEventListener('keydown', event => {
+            const step = { ArrowRight: 1, ArrowLeft: -1 }[event.key];
+            if (!step) return;
+            const at = TABS.findIndex(([id]) => this.tabs.get(id)!.button === document.activeElement), next = TABS[(at + step + TABS.length) % TABS.length][0];
+            this.open(next); this.tabs.get(next)!.button.focus(); event.preventDefault();
         });
-        flag.add(s.flag, 'gloss', 0, 1, 0.01).name('Блеск ткани').onChange(on('material'));
 
-        const dome = gui.addFolder('Купол');
-        dome.add({ folds: () => actions.newFolds() }, 'folds').name('🎲 Новые складки');
-        dome.add(s.drape, 'opening', 0, 1, 0.01).name('Раскрытие купола').onChange(on('pose'));
-        dome.add(s.drape, 'folds', 1, 6, 1).name('Складок на виток').onChange(on('pose'));
-        dome.add(s.drape, 'foldDepth', 0, 1, 0.01).name('Глубина складок').onChange(on('pose'));
-        dome.add(s.drape, 'sag', 0, 1, 0.01).name('Провисание ткани').onChange(on('sag'));
+        this.save = h('button', { type: 'button', class: 'primary', click: () => actions.save() }, this.saveLabel);
+        this.copy = h('button', { type: 'button', class: 'square', title: 'Копировать PNG в буфер', 'aria-label': 'Копировать PNG в буфер', click: () => actions.copy() }, icon('copy'));
+        const output = h('footer', { class: 'output' },
+            add(choice(s.output, 'size', 'PNG без фона, длинная сторона', [[2048, '2048'], [4096, '4096'], [8192, '8192']], changed('output'))),
+            add(choice(s.output, 'shadow', 'Тень на полу', [['none', 'Нет'], ['with', 'С флагом'], ['separate', 'Отдельно']], changed('output'))),
+            h('div', { class: 'row' }, this.save, this.copy));
 
-        const fringe = gui.addFolder('Бахрома и шнур');
-        fringe.add(s.fringe, 'show').name('Бахрома').onChange(on('fringe'));
-        fringe.add(s.fringe, 'color', options({ gold: 'Золото', silver: 'Серебро' })).name('Цвет').onChange(on('fringe'));
-        fringe.add(s.fringe, 'length', 1.5, 10, 0.1).name('Длина, см').onChange(on('fringe'));
-        fringe.add(s.fringe, 'density', 30, 150, 1).name('Нитей на 10 см').onFinishChange(on('fringe'));
-        fringe.add(s.fringe, 'cord').name('Шнур с кистями').onChange(on('fringe'));
-
-        const light = gui.addFolder('Свет');
-        light.add(s.view, 'style', options({ real: 'Реалистичный', anime: 'Аниме' })).name('Стиль').onChange(on('style'));
-        light.add(s.view, 'lineWidth', 0.5, 5, 0.1).name('Толщина контура').onChange(on('style'));
-        const presets = { ...Object.fromEntries(Object.entries(LIGHT_PRESETS).map(([k, p]) => [p.label, k])), 'Свой': 'custom' };
-        const preset = light.add(s.light, 'preset', presets).name('Пресет').onChange((id: string) => {
-            const p = LIGHT_PRESETS[id];
-            if (p) Object.assign(s.light, p.values);
-            actions.changed('light'); this.refresh();
-        });
-        const custom = (c: Controller) => c.onChange(() => { s.light.preset = 'custom'; preset.updateDisplay(); actions.changed('light'); });
-        custom(light.add(s.light, 'keyAzimuth', -180, 180, 1).name('Откуда светит, °'));
-        custom(light.add(s.light, 'keyElevation', 0, 89, 1).name('Высота света, °'));
-        custom(light.add(s.light, 'keyIntensity', 0, 3, 0.01).name('Яркость'));
-        custom(light.add(s.light, 'keyTemperature', 2500, 9000, 50).name('Температура, K'));
-        custom(light.add(s.light, 'softness', 0, 1, 0.01).name('Мягкость теней'));
-        custom(light.add(s.light, 'rimIntensity', 0, 3, 0.01).name('Контровой свет'));
-        custom(light.add(s.light, 'exposure', -2, 2, 0.05).name('Экспозиция, EV'));
-
-        const output = gui.addFolder('Экспорт PNG без фона');
-        output.add(s.output, 'longSide', { '2048 px': 2048, '4096 px': 4096, '6144 px': 6144, '8192 px': 8192 }).name('Размер').onChange(on('output'));
-        output.add(s.output, 'shadow', options({ none: 'Без тени', with: 'С тенью на полу', separate: 'Тень отдельным файлом' })).name('Тень').onChange(on('output'));
-        output.add({ save: () => actions.exportPNG() }, 'save').name('💾 Сохранить PNG');
-        output.add({ copy: () => actions.copyPNG() }, 'copy').name('📋 Копировать в буфер');
-
-        const view = gui.addFolder('Вид').close();
-        view.add(s.view, 'backdrop', options({ studio: 'Студия', checker: 'Шахматка (прозрачность)', light: 'Светлый' })).name('Фон окна').onChange(on('view'));
-        view.add({ reset: () => actions.resetView() }, 'reset').name('Сбросить камеру');
-        view.add({ reset: () => actions.resetAll() }, 'reset').name('Сбросить все настройки');
-        view.add({ version: `v${pkg.version}` }, 'version').name('Версия').disable();
+        host.replaceChildren(head, flag, list, h('div', { class: 'pages' }, shape, fringe, light, style), output);
+        this.open('shape');
+        this.sync();
     }
 
-    refresh() { this.gui.controllersRecursive().forEach(c => c.updateDisplay()); }
+    private page(id: Tab, ...children: HTMLElement[]) {
+        return h('section', { class: 'page', id: `page-${id}`, role: 'tabpanel', 'aria-labelledby': `tab-${id}` }, ...children);
+    }
 
-    dispose() { this.gui.destroy(); }
+    private open(id: Tab) {
+        for (const [key, { button, page }] of this.tabs) {
+            const on = key === id;
+            button.setAttribute('aria-selected', String(on)); button.tabIndex = on ? 0 : -1;
+            page.hidden = !on;
+        }
+    }
+
+    /** Shows the current settings in every control. */
+    sync() {
+        this.controls.forEach(c => c.sync());
+        for (const extra of this.extras) extra.element.hidden = extra.style !== this.settings.view.style;
+    }
+
+    showImage(source: CanvasImageSource, width: number, height: number, name: string) {
+        const ctx = this.thumb.getContext('2d')!, { width: w, height: h2 } = this.thumb, scale = Math.min(w / width, h2 / height);
+        ctx.clearRect(0, 0, w, h2);
+        ctx.drawImage(source, (w - width * scale) / 2, (h2 - height * scale) / 2, width * scale, height * scale);
+        this.name.textContent = name;
+    }
+
+    /** `null` means idle; otherwise the share of the picture that is ready. */
+    progress(share: number | null) {
+        const busy = share !== null;
+        this.save.disabled = this.copy.disabled = busy;
+        this.save.style.setProperty('--done', String(share ?? 0));
+        this.saveLabel.textContent = busy ? `Готовлю… ${Math.round(share * 100)}%` : 'Сохранить PNG';
+    }
 }

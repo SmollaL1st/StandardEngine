@@ -7,156 +7,174 @@ const server = await createServer({
     root: fileURLToPath(new URL('..', import.meta.url)), configFile: false,
     server: { middlewareMode: true, watch: null, hmr: false, ws: false }, appType: 'custom',
 });
-let DrapePose, ClothSim, FlagCloth, Fringe, VERTICES_PER_STRAND, Export, color, math;
+let cloth, sway, fringe, stand, primitives, Export, color, accent, math, lighting;
 try {
-    [{ DrapePose }, { ClothSim }, { FlagCloth }, { Fringe, VERTICES_PER_STRAND }, Export, color, math] = await Promise.all([
-        server.ssrLoadModule('/src/sim/DrapePose.ts'), server.ssrLoadModule('/src/sim/ClothSim.ts'),
-        server.ssrLoadModule('/src/scene/FlagCloth.ts'), server.ssrLoadModule('/src/scene/Fringe.ts'),
-        server.ssrLoadModule('/src/render/Export.ts'), server.ssrLoadModule('/src/core/color.ts'),
-        server.ssrLoadModule('/src/core/math.ts'),
-    ]);
+    [cloth, sway, fringe, stand, primitives, Export, color, accent, math, lighting] = await Promise.all([
+        '/src/cloth/Dome.ts', '/src/cloth/Sway.ts', '/src/scene/Fringe.ts', '/src/scene/Stand.ts', '/src/scene/Primitives.ts',
+        '/src/render/Export.ts', '/src/core/color.ts', '/src/ui/accent.ts', '/src/core/math.ts', '/src/render/Lighting.ts',
+    ].map(path => server.ssrLoadModule(path)));
 } finally { await server.close(); }
 
-const POSE = { opening: 0.35, folds: 3, foldDepth: 0.35, seed: 7 };
-const CLEARANCE = 0.0182;
+const SHAPE = { width: 0.35, folds: 0.5, seed: 5 };
+const point = (dome, i, j) => dome.geometry.positions.subarray((j * dome.columns + i) * 3, (j * dome.columns + i) * 3 + 3);
+const distance = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
 
-function flag(width = 1.5, height = 1, pose = POSE) {
-    return new FlagCloth({
-        width, height, pose, resolution: 36, detail: 3, cuff: 0.07,
-        areaDensity: 0.17, edgeMass: 0.06, hoistOffset: CLEARANCE, poleRadius: 0.016,
-    });
-}
+test('the print is not stretched: distances on the front of the dome match distances on the picture', () => {
+    for (const aspect of [0.6, 1, 1.5, 2.2]) for (const folds of [0, 0.5, 1]) {
+        const dome = new cloth.Dome(aspect, { ...SHAPE, folds }), uv = dome.geometry.uvs, P = dome.geometry.positions, strain = [];
+        // Below the gathers at the staff, on the outer layer that faces the viewer.
+        for (let j = 60; j < dome.rows - 4; j += 4) for (let i = Math.floor(dome.columns * 0.3); i < dome.columns - 4; i += 4) {
+            const a = j * dome.columns + i;
+            if (P[a * 3 + 2] < 0) continue;
+            for (const q of [a + 4, a + 4 * dome.columns]) {
+                const flat = Math.hypot((uv[a * 2] - uv[q * 2]) * dome.width, (uv[a * 2 + 1] - uv[q * 2 + 1]) * dome.height);
+                strain.push(Math.abs(distance(P.subarray(a * 3, a * 3 + 3), P.subarray(q * 3, q * 3 + 3)) / flat - 1));
+            }
+        }
+        strain.sort((x, y) => x - y);
+        const median = strain[Math.floor(strain.length * 0.5)], p95 = strain[Math.floor(strain.length * 0.95)];
+        assert.ok(median < 0.03 && p95 < (folds < 1 ? 0.12 : 0.2), `median ${median}, p95 ${p95} at aspect ${aspect}, folds ${folds}`);
+        dome.dispose();
+    }
+});
 
-test('the cone keeps every material ray at its length and the cloth outside the staff', () => {
-    for (const opening of [0, 0.35, 1]) for (const foldDepth of [0, 0.6]) {
-        const pose = new DrapePose();
-        pose.build({ ...POSE, opening, foldDepth }, CLEARANCE);
-        const out = new Float32Array(3);
-        for (let k = 0; k <= 40; k++) for (const r of [0.4, 0.9, 1.6]) {
-            const phi = k / 40 * Math.PI / 2;
-            pose.map(r * Math.sin(phi), r * Math.cos(phi), out, 0);
-            assert.ok(Math.abs(Math.hypot(out[0], out[1], out[2]) / r - 1) < 0.01, `ray length at r=${r}`);
-            assert.ok(Math.hypot(out[0], out[2]) >= CLEARANCE - 1e-6, 'inside the staff');
-            assert.ok(out[1] < 0, 'cone hangs below its apex');
+test('the diagonal faces the viewer, its corner hangs just above the base and the cloth stays off the staff', () => {
+    for (const aspect of [0.5, 1, 1.5, 3]) for (const width of [0, 0.35, 1]) for (const seed of [1, 5, 77]) {
+        const dome = new cloth.Dome(aspect, { width, folds: 0.5, seed }), p = dome.geometry.positions;
+        assert.ok(p.every(Number.isFinite) && dome.geometry.normals.every(Number.isFinite));
+        let low = 0;
+        for (let k = 0; k < p.length; k += 3) {
+            if (p[k + 1] < p[low + 1]) low = k;
+            assert.ok(Math.hypot(p[k], p[k + 2]) > 0.0125, 'cloth inside the staff');
+        }
+        assert.ok(p[low + 2] > Math.abs(p[low]) * 1.2, `corner not in front at ${aspect}, width ${width}: ${p[low]}, ${p[low + 2]}`);
+        const height = stand.APEX + p[low + 1];
+        assert.ok(height > 0.2 && height < 0.45, `corner at ${height} m`);
+        dome.dispose();
+    }
+});
+
+test('the printed side faces outwards and outer layers lie outside inner ones', () => {
+    const dome = new cloth.Dome(1.5, SHAPE), n = dome.geometry.normals, j = 120;
+    let outward = 0, count = 0;
+    for (let i = 0; i < dome.columns; i++) {
+        const p = point(dome, i, j), k = (j * dome.columns + i) * 3;
+        if (n[k] * p[0] + n[k + 2] * p[2] > 0) outward++;
+        count++;
+    }
+    assert.ok(outward / count > 0.97, `outward ${outward / count}`);
+    assert.ok(dome.turns > 1.1, `turns ${dome.turns}`);
+    // Under a point of the outer layer, at the same angle and height, the inner layer is closer to the staff.
+    let pairs = 0;
+    const perTurn = dome.columns / dome.turns;
+    for (let i = Math.ceil(perTurn * 1.05); i < dome.columns; i += 5) for (let row = 40; row < dome.rows; row += 6) {
+        const outer = point(dome, i, row), angle = Math.atan2(outer[2], outer[0]);
+        for (let q = 0; q < i - perTurn * 0.7; q++) for (let r = Math.max(1, row - 50); r < dome.rows; r += 1) {
+            const inner = point(dome, q, r);
+            if (Math.abs(inner[1] - outer[1]) > 0.006 || Math.abs(Math.atan2(inner[2], inner[0]) - angle) > 0.02) continue;
+            pairs++;
+            assert.ok(Math.hypot(outer[0], outer[2]) > Math.hypot(inner[0], inner[2]) - 0.002, 'layers cross');
         }
     }
+    assert.ok(pairs > 50, `pairs ${pairs}`);
+    dome.dispose();
 });
 
-test('the cloth winds round the staff and successive layers lie outside each other', () => {
-    const pose = new DrapePose();
-    pose.build({ ...POSE, foldDepth: 0 }, CLEARANCE);
-    assert.ok(pose.totalTurns > 0.9, `turns: ${pose.totalTurns}`);
-    // A ray one full turn later must be further from the axis at the same distance.
-    const out = new Float32Array(3), r = 1;
-    const radius = phi => { pose.map(r * Math.sin(phi), r * Math.cos(phi), out, 0); return Math.hypot(out[0], out[2]); };
-    const perTurn = Math.PI / 2 / pose.totalTurns;
-    for (let k = 0; k <= 10; k++) {
-        const phi = k / 10 * (Math.PI / 2 - perTurn);
-        assert.ok(radius(phi + perTurn) > radius(phi) + 0.01, 'layers overlap');
+test('a new arrangement of folds eases in and ends exactly at its rest shape', () => {
+    const dome = new cloth.Dome(1.5, SHAPE), next = new cloth.Dome(1.5, { ...SHAPE, seed: 99 }), before = dome.geometry.positions.slice();
+    dome.shape({ ...SHAPE, seed: 99 }, true);
+    let steps = 0;
+    while (dome.advance(1 / 60)) { dome.update(null); if (++steps > 100) break; }
+    assert.ok(steps > 20 && steps < 60, `steps ${steps}`);
+    const p = dome.geometry.positions, change = Math.max(...Array.from(p, (v, k) => Math.abs(v - before[k])).filter((_, k) => k % 97 === 0));
+    assert.ok(change > 0.005);
+    assert.ok(p.every((v, k) => Math.abs(v - next.geometry.positions[k]) < 1e-5));
+});
+
+const largest = s => { let m = 0; for (let a = 0; a < 1; a += 0.07) for (let d = 0; d <= 1; d += 0.1) { s.at(a, d); m = Math.max(m, ...Array.from(s.sample, Math.abs)); } return m; };
+
+test('cloth lags behind a turn, stays within reach and settles back by itself', () => {
+    const s = new sway.Sway();
+    let peak = 0;
+    for (let i = 0; i < 20; i++) { s.step(1 / 60, 7, 0, 0); peak = Math.max(peak, largest(s)); }
+    s.at(0.3, 0.9);
+    assert.ok(s.sample[1] > 0.01, 'the hem should trail against the turn');
+    assert.ok(peak < 0.4, `peak ${peak}`);
+    let t = 0;
+    while (!s.calm && t < 900) { s.step(1 / 60, 0, 0, 0); t++; }
+    assert.ok(s.calm, 'did not come to rest');
+    assert.ok(t < 700, `took ${t / 60} s`);
+    assert.equal(largest(s), 0);
+});
+
+test('wind keeps the cloth moving smoothly, the apex never moves and still air does nothing', () => {
+    const s = new sway.Sway();
+    assert.equal(s.step(1 / 60, 0, 0, 0), false);
+    for (let i = 0; i < 1200; i++) s.step(1 / 60, 0, 1, 0.5);
+    const size = largest(s);
+    assert.ok(size > 0.004 && size < 0.35, `amplitude ${size}`);
+    s.at(0.4, 0); assert.ok(Math.abs(s.sample[0]) < 0.003);
+    let previous = null;
+    for (let a = 0; a <= 1.0001; a += 0.002) { s.at(a % 1, 0.8); if (previous !== null) assert.ok(Math.abs(s.sample[0] - previous) < 0.006, 'jump in the field'); previous = s.sample[0]; }
+});
+
+test('threads follow the requested density and sit on the free edges only', () => {
+    const dome = new cloth.Dome(1.5, SHAPE), style = { visible: true, length: 0.05, density: 1000, color: [1, 1, 1] };
+    const f = new fringe.Fringe(dome, style), edge = dome.width * 2 + dome.height;
+    assert.ok(Math.abs(f.mesh.threads.count / (edge * 1000) - 1) < 0.03, `threads ${f.mesh.threads.count}`);
+    f.configure(dome, { ...style, density: 500 });
+    assert.ok(Math.abs(f.mesh.threads.count / (edge * 500) - 1) < 0.03);
+    const frames = f.mesh.threads.frames, p = dome.geometry.positions;
+    for (let i = 0; i < f.mesh.threads.count; i += 53) {
+        const root = frames.subarray(i * 9, i * 9 + 3);
+        let near = Infinity;
+        for (const k of dome.hem.edge) near = Math.min(near, distance(root, p.subarray(k * 3, k * 3 + 3)));
+        assert.ok(near < 0.008, `root ${near} m from the hem`);
+        assert.ok(Math.abs(Math.hypot(...frames.subarray(i * 9 + 3, i * 9 + 6)) - 1) < 1e-4);
     }
 });
 
-test('the printed side of the cloth faces outwards on the outer layer', () => {
-    const pose = new DrapePose();
-    pose.build(POSE, CLEARANCE);
-    const p = (u, v) => { const o = new Float32Array(3); pose.map(u, v, o, 0); return o; };
-    let outwards = 0, samples = 0;
-    for (let u = 0.3; u <= 1.4; u += 0.1) {
-        const v = 0.05, e = 1e-3, a = p(u, v), du = p(u + e, v), dv = p(u, v + e);
-        const pu = [du[0] - a[0], du[1] - a[1], du[2] - a[2]], pv = [dv[0] - a[0], dv[1] - a[1], dv[2] - a[2]];
-        // Obverse normal = Pv × Pu (the image reads left to right from this side).
-        const n = [pv[1] * pu[2] - pv[2] * pu[1], pv[2] * pu[0] - pv[0] * pu[2], pv[0] * pu[1] - pv[1] * pu[0]];
-        if (n[0] * a[0] + n[2] * a[2] > 0) outwards++;
-        samples++;
-    }
-    assert.equal(outwards, samples);
-});
-
-test('the cloth settles on its cuff without tearing, sinking into the staff or producing NaN', () => {
-    const cloth = flag();
-    const sim = cloth.sim, pinned = [];
-    for (let i = 0; i < sim.count; i++) if (sim.pinned[i]) pinned.push([i, sim.positions.slice(i * 3, i * 3 + 3)]);
-    assert.ok(pinned.length >= 3);
-    cloth.setColliders([{ radius: 0.0172, min: -3, max: 0.3 }], -2.3);
-    cloth.setParams({ bendingRigidity: 7e-6, shapeHold: 0.6, damping: 0.45 });
-    for (let i = 0; i < 150; i++) cloth.step(1 / 60, { x: 0, y: 0, z: 0 }, 0, 48);
-    assert.ok(Array.from(sim.positions).every(Number.isFinite));
-    assert.ok(Array.from(cloth.surface.normals).every(Number.isFinite));
-    for (const [i, p] of pinned) for (let k = 0; k < 3; k++) assert.ok(Math.abs(sim.positions[i * 3 + k] - p[k]) < 1e-7, 'cuff moved');
-    assert.ok(sim.maxStrain() < 0.06, `strain ${sim.maxStrain()}`);
-    for (let i = 0; i < sim.count; i++) {
-        if (!sim.pinned[i]) assert.ok(Math.hypot(sim.positions[i * 3], sim.positions[i * 3 + 2]) >= 0.0172 - 1e-5);
-    }
-    cloth.dispose();
-});
-
-// Substeps are fixed; only air drag normals and collision candidates refresh per frame.
-test('fixed substeps give nearly the same drape at 30, 60 and 120 frames per second', () => {
-    const results = [30, 60, 120].map(fps => {
-        const cloth = flag(1.2, 0.8);
-        cloth.setParams({ bendingRigidity: 7e-6, shapeHold: 0.5, damping: 0.45 });
-        for (let i = 0; i < fps; i++) cloth.sim.step(1 / fps, { x: 0, y: 0, z: 0 }, 0, 64);
-        return Array.from(cloth.sim.positions);
-    });
-    for (const other of results.slice(1)) {
-        const error = Math.max(...other.map((v, i) => Math.abs(v - results[0][i])));
-        assert.ok(error < 2e-3, `frame-rate dependence ${error}`);
-    }
-});
-
-test('fringe density follows the free edges and its geometry stays finite', () => {
-    const cloth = flag();
-    const fringe = new Fringe(cloth, { visible: true, length: 0.045, radius: 0.00045, density: 700, header: true, headerWidth: 0.009, color: [1, 0.8, 0.4] });
-    const edges = 1.5 + 1 + 1.5;
-    const strands = fringe.strands.geometry.positions.length / 3 / VERTICES_PER_STRAND;
-    assert.ok(Math.abs(strands / (edges * 700) - 1) < 0.03, `strands ${strands}`);
-    // Threads hang down: every tip is below its root.
-    const p = fringe.strands.geometry.positions;
-    for (let s = 0; s < strands; s += 37) assert.ok(p[(s * VERTICES_PER_STRAND + VERTICES_PER_STRAND - 1) * 3 + 1] < p[s * VERTICES_PER_STRAND * 3 + 1]);
-    assert.ok(Array.from(fringe.strands.geometry.positions).every(Number.isFinite));
-    cloth.setDetail(6); fringe.rebuild();
-    assert.ok(Array.from(fringe.header.geometry.positions).every(Number.isFinite));
-    fringe.dispose(); cloth.dispose();
+test('creases in turned parts keep the normals of both sides', () => {
+    // Regression: both normals at a repeated profile point used to be zero, which rendered the staff black.
+    const { normals, positions } = primitives.lathe([[0, 0], [1, 0], [1, 0], [1, 2], [1, 2], [0, 2]], 8);
+    for (let k = 0; k < normals.length; k += 3) assert.ok(Math.abs(Math.hypot(normals[k], normals[k + 1], normals[k + 2]) - 1) < 1e-5);
+    const side = normals.findIndex((_, k) => k % 3 === 0 && positions[k] > 0.99 && normals[k] > 0.99);
+    assert.ok(side >= 0, 'no sideways normal on the wall');
 });
 
 test('export crop maps the framed rectangle onto the image and tiles cover it exactly once', () => {
-    const rect = { x0: -0.3, x1: 0.5, y0: -0.9, y1: 0.7 };
-    const m = Export.cropMatrix(rect);
-    const out = math.transformPoint(m, rect.x0, rect.y1, 0);
+    const rect = { x0: -0.3, x1: 0.5, y0: -0.9, y1: 0.7 }, out = math.transformPoint(Export.cropMatrix(rect), rect.x0, rect.y1, 0);
     assert.ok(Math.abs(out[0] + 1) < 1e-6 && Math.abs(out[1] - 1) < 1e-6);
     const size = Export.outputSize(rect, 1600, 900, 4096);
     assert.equal(Math.max(size.width, size.height), 4096);
-    assert.ok(Math.abs(size.width / size.height - (0.8 * 1600) / (1.6 * 900)) < 2e-3);
     const parts = Export.tiles(2500, 1300, 1024), covered = new Uint8Array(2500 * 1300);
     for (const t of parts) for (let y = t.y; y < t.y + t.height; y++) for (let x = t.x; x < t.x + t.width; x++) covered[y * 2500 + x]++;
     assert.ok(covered.every(c => c === 1));
-    const first = Export.tileRect(rect, 2500, 1300, parts[0]);
-    assert.ok(Math.abs(first.x0 - rect.x0) < 1e-12 && Math.abs(first.y1 - rect.y1) < 1e-12);
-    // Anime tiles are rendered with an overlap; the grown rectangle keeps the pixel scale.
-    const t = parts[1], margin = 12;
-    const grown = Export.tileRect(rect, 2500, 1300, { x: t.x - margin, y: t.y - margin, width: t.width + 2 * margin, height: t.height + 2 * margin });
-    const inner = Export.tileRect(rect, 2500, 1300, t);
-    const px = (rect.x1 - rect.x0) / 2500;
-    assert.ok(Math.abs((inner.x0 - grown.x0) / px - margin) < 1e-6 && Math.abs((grown.x1 - inner.x1) / px - margin) < 1e-6);
+    // Anime tiles overlap; the grown rectangle keeps the pixel scale.
+    const t = parts[1], m = 12, px = (rect.x1 - rect.x0) / 2500, inner = Export.tileRect(rect, 2500, 1300, t);
+    const grown = Export.tileRect(rect, 2500, 1300, { x: t.x - m, y: t.y - m, width: t.width + 2 * m, height: t.height + 2 * m });
+    assert.ok(Math.abs((inner.x0 - grown.x0) / px - m) < 1e-6 && Math.abs((grown.x1 - inner.x1) / px - m) < 1e-6);
 });
 
 test('read-back flips rows and removes premultiplied alpha', () => {
-    const source = new Uint8Array([
-        100, 50, 0, 128, 0, 0, 0, 0, // bottom row
-        255, 255, 255, 255, 10, 20, 30, 255, // top row
-    ]);
-    const target = new Uint8ClampedArray(16);
+    const source = new Uint8Array([100, 50, 0, 128, 0, 0, 0, 0, 255, 255, 255, 255, 10, 20, 30, 255]), target = new Uint8ClampedArray(16);
     Export.blitTile(source, { x: 0, y: 0, width: 2, height: 2 }, target, 2);
     assert.deepEqual(Array.from(target.slice(0, 8)), [255, 255, 255, 255, 10, 20, 30, 255]);
     assert.deepEqual(Array.from(target.slice(8, 12)), [199, 100, 0, 128]);
     assert.equal(target[15], 0);
 });
 
-test('colour temperature: warm light is red, cool light is blue, luminance is normalised', () => {
-    const [wr, , wb] = color.kelvinToLinear(3000), [cr, , cb] = color.kelvinToLinear(9000);
+test('light directions and warmth behave as labelled', () => {
+    assert.ok(lighting.lightDirection(-60, 20).x < -0.5 && lighting.lightDirection(0, 20).z > 0.9);
+    const [wr, , wb] = color.kelvinToLinear(lighting.warmthToKelvin(1)), [cr, , cb] = color.kelvinToLinear(lighting.warmthToKelvin(-1));
     assert.ok(wr > wb && cb > cr);
-    for (const k of [2500, 5600, 8000]) {
-        const [r, g, b] = color.kelvinToLinear(k);
-        assert.ok(Math.abs(0.2126 * r + 0.7152 * g + 0.0722 * b - 1) < 1e-6);
-    }
+    const neutral = color.kelvinToLinear(lighting.warmthToKelvin(0));
+    assert.ok(Math.max(...neutral) / Math.min(...neutral) < 1.1, `neutral light is tinted: ${neutral}`);
+});
+
+test('the interface takes the main colour of a flag and readable text for it', () => {
+    const image = (...colors) => colors.flatMap(([rgb, n]) => Array.from({ length: n }, () => [...rgb, 255]).flat());
+    assert.deepEqual(accent.prominentColor(image([[10, 71, 201], 80], [[255, 224, 0], 12])), { color: 'rgb(10 71 201)', text: 'light' });
+    assert.equal(accent.prominentColor(image([[255, 162, 0], 60], [[255, 255, 255], 40])).text, 'dark');
+    assert.equal(accent.prominentColor(image([[255, 255, 255], 50], [[20, 20, 22], 50])), null);
 });

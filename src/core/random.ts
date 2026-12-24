@@ -21,3 +21,13 @@ export function noise1(x: number, seed = 0) {
     const a = hash(i + offset), b = hash(i + 1 + offset);
     return (a + (b - a) * u) * 2 - 1;
 }
+
+/** Smooth 2D value noise in [-1, 1]. */
+export function noise2(x: number, y: number, seed = 0) {
+    const ix = Math.floor(x), iy = Math.floor(y), fx = x - ix, fy = y - iy;
+    const u = fx * fx * (3 - 2 * fx), v = fy * fy * (3 - 2 * fy);
+    const at = (i: number, j: number) => hash(i + j * 157.31 + seed * 57.31);
+    const top = at(ix, iy) * (1 - u) + at(ix + 1, iy) * u;
+    const bottom = at(ix, iy + 1) * (1 - u) + at(ix + 1, iy + 1) * u;
+    return (top * (1 - v) + bottom * v) * 2 - 1;
+}

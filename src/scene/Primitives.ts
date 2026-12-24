@@ -18,7 +18,6 @@ function pack(positions: number[], normals: number[], uvs: number[], tangents: n
 export function lathe(profile: Profile, segments = 64): GeometryData {
     const positions: number[] = [], normals: number[] = [], uvs: number[] = [], tangents: number[] = [], indices: number[] = [];
     const n = profile.length;
-    const same = (a: number, b: number) => b >= 0 && b < n && Math.abs(profile[a][0] - profile[b][0]) < 1e-9 && Math.abs(profile[a][1] - profile[b][1]) < 1e-9;
     const segment = (a: number, b: number) => {
         const dr = profile[b][0] - profile[a][0], dy = profile[b][1] - profile[a][1], l = Math.hypot(dr, dy);
         return l < 1e-12 ? null : [dy / l, -dr / l, dr / l, dy / l];
@@ -26,8 +25,8 @@ export function lathe(profile: Profile, segments = 64): GeometryData {
     let distance = 0;
     for (let k = 0; k < n; k++) {
         if (k > 0) distance += Math.hypot(profile[k][0] - profile[k - 1][0], profile[k][1] - profile[k - 1][1]);
-        const before = k > 0 && !same(k, k + 1) ? segment(k - 1, k) : null;
-        const after = k < n - 1 && !same(k, k - 1) ? segment(k, k + 1) : null;
+        // A repeated point has a zero-length segment on one side, which leaves only the other: a crease.
+        const before = k > 0 ? segment(k - 1, k) : null, after = k < n - 1 ? segment(k, k + 1) : null;
         let nr = (before?.[0] ?? 0) + (after?.[0] ?? 0), ny = (before?.[1] ?? 0) + (after?.[1] ?? 0);
         let tr = (before?.[2] ?? 0) + (after?.[2] ?? 0), ty = (before?.[3] ?? 0) + (after?.[3] ?? 0);
         const nl = Math.hypot(nr, ny) || 1, tl = Math.hypot(tr, ty) || 1;
@@ -106,19 +105,6 @@ export function transform(data: GeometryData, point: VecMap, direction: VecMap, 
 
 export const translate = (data: GeometryData, x: number, y: number, z: number) =>
     transform(data, p => { p.x += x; p.y += y; p.z += z; }, () => undefined);
-
-export function rotateY(data: GeometryData, angle: number) {
-    const c = Math.cos(angle), s = Math.sin(angle);
-    const rotate = (v: Vec3) => { const x = v.x * c + v.z * s, z = -v.x * s + v.z * c; v.x = x; v.z = z; };
-    return transform(data, rotate, rotate);
-}
-
-/** Rotates about the z axis around a pivot, for tilted tripod legs and similar parts. */
-export function rotateZ(data: GeometryData, angle: number) {
-    const c = Math.cos(angle), s = Math.sin(angle);
-    const rotate = (v: Vec3) => { const x = v.x * c - v.y * s, y = v.x * s + v.y * c; v.x = x; v.y = y; };
-    return transform(data, rotate, rotate);
-}
 
 /** Squashes along z, for flat blades turned on a lathe. */
 export function flattenZ(data: GeometryData, factor: number) {

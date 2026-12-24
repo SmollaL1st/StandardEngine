@@ -1,7 +1,7 @@
 {
   "name": "standardengine",
   "private": true,
-  "version": "2.0.0",
+  "version": "3.0.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -10,10 +10,10 @@
     "test": "node --test tests/*.test.mjs"
   },
   "devDependencies": {
-    "typescript": "~7.0.2",
-    "vite": "^8.2.0"
+    "typescript": "~7.1.2",
+    "vite": "^8.4.6"
   },
   "dependencies": {
-    "lil-gui": "^0.21.0"
+    "@fontsource-variable/golos-text": "^5.3.1"
   }
 }

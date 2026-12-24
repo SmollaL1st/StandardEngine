@@ -34,6 +34,17 @@ export class Geometry {
     dispose() { this.disposed = true; }
 }
 
+/** Per-instance data for fringe threads: where each leaves the hem and how it differs from the rest. */
+export class ThreadSet {
+    count = 0;
+    /** root (3), outward (3), face normal (3) */
+    frames = new Float32Array();
+    /** length factor, side of the cloth, lean, shade */
+    seeds = new Float32Array();
+    revision = 0;
+    layout = 0;
+}
+
 export class ImageTexture {
     readonly source: TexImageSource;
     readonly width: number;
@@ -46,7 +57,7 @@ export class ImageTexture {
     dispose() { this.disposed = true; }
 }
 
-export type MaterialType = 'cloth' | 'metal' | 'lacquer' | 'strand' | 'floor' | 'catcher';
+export type MaterialType = 'cloth' | 'metal' | 'cord' | 'floor';
 
 export interface Material {
     type: MaterialType;
@@ -54,13 +65,12 @@ export interface Material {
     color: RGB;
     roughness: number;
     specular: number;
-    sheen: number;
-    anisotropy: number;
-    translucency: number;
-    weave: number;
-    grain: number;
     /** Stripe frequencies across (x) and along (y) the UV direction, for twisted cords. */
     stripes: [number, number];
+    /** Length and radius of a fringe thread, m. */
+    thread: [number, number];
+    /** Colour of the braid sewn over the hem; black means no braid. */
+    braid: RGB;
     texture: ImageTexture | null;
     /** Physical size of the textile, for the weave pattern. */
     size: [number, number];
@@ -70,8 +80,8 @@ export interface Material {
 
 export function material(type: MaterialType, color: RGB, values: Partial<Material> = {}): Material {
     return {
-        type, color, roughness: 0.5, specular: 0.5, sheen: 0, anisotropy: 0, translucency: 0, weave: 0, grain: 0,
-        stripes: [0, 0], texture: null, size: [1, 1], flipU: false, ...values,
+        type, color, roughness: 0.5, specular: 0.5,
+        stripes: [0, 0], thread: [0, 0], braid: [0, 0, 0], texture: null, size: [1, 1], flipU: false, ...values,
     };
 }
 
@@ -81,6 +91,8 @@ export class Mesh {
     model: Mat4 = identity();
     visible = true;
     castShadow = true;
+    /** When set, the geometry is a thread template drawn once per entry. */
+    threads: ThreadSet | null = null;
     readonly name: string;
     constructor(name: string, geometry: Geometry, mat: Material) {
         this.name = name; this.geometry = geometry; this.material = mat;

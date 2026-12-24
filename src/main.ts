@@ -1,18 +1,18 @@
+import '@fontsource-variable/golos-text/wght.css';
 import './style.css';
 import { App } from './app/App';
 
-const viewport = document.getElementById('viewport')!;
-const panel = document.getElementById('panel')!;
-const status = viewport.querySelector('.toast')!;
-
+const root = document.getElementById('app')!;
 let app: App | undefined;
 try {
-    app = new App(viewport, panel);
+    app = new App(root);
     void app.start(`${import.meta.env.BASE_URL}Flag.svg`);
+    // Lets the console and automated checks drive the scene during development.
+    if (import.meta.env.DEV) Object.assign(window, { app });
 } catch (error) {
     console.error(error);
-    status.textContent = error instanceof Error ? error.message : String(error);
-    status.classList.add('visible', 'error');
+    const toast = root.querySelector('.toast')!;
+    toast.textContent = error instanceof Error ? error.message : String(error);
+    toast.classList.add('visible', 'error');
 }
-
 if (import.meta.hot) import.meta.hot.dispose(() => app?.dispose());
